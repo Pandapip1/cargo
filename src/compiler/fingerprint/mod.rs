@@ -438,6 +438,19 @@ enum FingerprintComparison {
     },
 }
 
+pub(super) fn measurement_export_path(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<PathBuf> {
+    (unit.target.proc_macro() && unit.mode == crate::compiler::CompileMode::Build)
+        .then(|| build_runner.files().fingerprint_file_path(unit, "measurement-exports-"))
+}
+
+fn measurement_export_fingerprint(path: &Path) -> CargoResult<LocalFingerprint> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read measurement exports from {}", path.display()))?;
+    let exports: Vec<String> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid measurement exports in {}", path.display()))?;
+    Ok(LocalFingerprint::Precalculated(serde_json::to_string(&exports)?))
+}
+
 /// Determines if a [`Unit`] is up-to-date, and if not prepares necessary work to
 /// update the persisted fingerprint.
 ///
@@ -580,6 +593,16 @@ pub fn prepare_target(
                 *fingerprint.local.lock().unwrap() = new_local;
             }
 
+            write_fingerprint(&loc, &fingerprint)
+        })
+    } else if let Some(path) = measurement_export_path(build_runner, unit) {
+        Work::new(move |_| {
+            let exports = measurement_export_fingerprint(&path)?;
+            let mut local = fingerprint.local.lock().unwrap();
+            local.retain(|entry| !matches!(entry, LocalFingerprint::Precalculated(_)));
+            local.push(exports);
+            drop(local);
+            fingerprint.clear_memoized();
             write_fingerprint(&loc, &fingerprint)
         })
     } else {
@@ -1592,7 +1615,7 @@ fn calculate_normal(
     let build_root = build_root(build_runner);
     let is_any_doc_gen = unit.mode.is_doc() || unit.mode.is_doc_scrape();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
-    let local = if is_any_doc_gen && !rustdoc_depinfo_enabled {
+    let mut local = if is_any_doc_gen && !rustdoc_depinfo_enabled {
         // rustdoc does not have dep-info files.
         let fingerprint = pkg_fingerprint(build_runner.bcx, &unit.pkg).with_context(|| {
             format!(
@@ -1612,12 +1635,19 @@ fn calculate_normal(
 
     // Figure out what the outputs of our unit is, and we'll be storing them
     // into the fingerprint as well.
-    let outputs = build_runner
+    let mut outputs: Vec<_> = build_runner
         .outputs(unit)?
         .iter()
         .filter(|output| !matches!(output.flavor, FileFlavor::DebugInfo | FileFlavor::Auxiliary))
         .map(|output| output.path.clone())
         .collect();
+
+    if let Some(path) = measurement_export_path(build_runner, unit) {
+        if path.try_exists()? {
+            local.push(measurement_export_fingerprint(&path)?);
+        }
+        outputs.push(path);
+    }
 
     // Fill out a bunch more information that we'll be tracking typically
     // hashed to take up less space on disk as we just need to know when things

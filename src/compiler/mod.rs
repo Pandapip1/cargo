@@ -339,6 +339,13 @@ fn rustc(
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let is_local = unit.is_local();
     let artifact = unit.artifact;
+    let measurement_export_file = fingerprint::measurement_export_path(build_runner, unit);
+    if measurement_export_file.is_some() {
+        let mut link_outputs = outputs.iter().filter(|file| file.flavor == FileFlavor::Linkable);
+        let output = link_outputs.next().context("missing proc-macro library output")?;
+        anyhow::ensure!(link_outputs.next().is_none(), "multiple proc-macro library outputs");
+        output_options.measurement_artifact = Some(output.path.clone());
+    }
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = build_sbom(build_runner, unit)?;
 
@@ -502,6 +509,14 @@ fn rustc(
         // Exec should never return with success *and* generate an error.
         debug_assert_eq!(output_options.errors_seen, 0);
 
+        if let Some(path) = measurement_export_file {
+            let exports = output_options.measurement_exports.take().with_context(|| {
+                format!("rustc did not report the linked proc-macro artifact for {name}")
+            })?;
+            let contents = serde_json::to_vec(&exports)?;
+            paths::write_atomic(&path, &contents)
+                .with_context(|| format!("failed to record measurement exports at {}", path.display()))?;
+        }
         if rustc_dep_info_loc.exists() {
             fingerprint::translate_dep_info(
                 &rustc_dep_info_loc,
@@ -1939,6 +1954,8 @@ fn envify(s: &str) -> String {
 /// Configuration of the display of messages emitted by the compiler,
 /// e.g. diagnostics, warnings, errors, and message caching.
 struct OutputOptions {
+    measurement_exports: Option<Vec<String>>,
+    measurement_artifact: Option<PathBuf>,
     /// What format we're emitting from Cargo itself.
     format: MessageFormat,
     /// Where to write the JSON messages to support playback later if the unit
@@ -1975,6 +1992,8 @@ impl OutputOptions {
             format,
             cache_cell,
             show_diagnostics,
+            measurement_artifact: None,
+            measurement_exports: None,
             warnings_seen: 0,
             errors_seen: 0,
         }
@@ -1993,6 +2012,8 @@ impl OutputOptions {
             format,
             cache_cell,
             show_diagnostics,
+            measurement_artifact: None,
+            measurement_exports: None,
             warnings_seen: 0,
             errors_seen: 0,
         }
@@ -2302,6 +2323,19 @@ fn on_stderr_line_inner(
 
     if let Ok(artifact) = serde_json::from_str::<ArtifactNotification<'_>>(compiler_message.get()) {
         trace!("found directive from rustc: `{}`", artifact.artifact);
+        #[derive(serde::Deserialize)]
+        struct LinkNotification {
+            emit: String,
+            #[serde(default)]
+            measurement_exports: Vec<String>,
+        }
+        if options.measurement_artifact.as_deref() == Some(Path::new(artifact.artifact.as_ref())) {
+            let linked: LinkNotification = serde_json::from_str(compiler_message.get())
+                .with_context(|| format!("invalid proc-macro artifact notification for {}", artifact.artifact))?;
+            anyhow::ensure!(linked.emit == "link", "expected proc-macro link notification for {}", artifact.artifact);
+            anyhow::ensure!(options.measurement_exports.replace(linked.measurement_exports).is_none(),
+                "rustc reported multiple proc-macro link notifications for {}", artifact.artifact);
+        }
         if artifact.artifact.ends_with(".rmeta") {
             debug!("looks like metadata finished early!");
             state.rmeta_produced();
