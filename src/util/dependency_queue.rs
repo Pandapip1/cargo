@@ -24,13 +24,15 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
     /// A reverse mapping of a package to all packages that depend on that
     /// package.
     ///
+    /// This map is statically known and does not get updated throughout the
+    /// lifecycle of the `DependencyQueue`.
+    ///
     /// This is sort of like a `HashMap<(N, E), HashSet<N>>` map, but more
     /// easily indexable with just an `N`
     reverse_dep_map: HashMap<N, HashMap<E, HashSet<N>>>,
 
     /// The relative priority of this package. Higher values should be scheduled sooner.
     priority: HashMap<N, usize>,
-    completed: HashSet<(N, E)>,
 
     /// An expected cost for building this package. Used to determine priority.
     cost: HashMap<N, usize>,
@@ -49,7 +51,6 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
             dep_map: HashMap::default(),
             reverse_dep_map: HashMap::default(),
             priority: HashMap::default(),
-            completed: HashSet::default(),
             cost: HashMap::default(),
         }
     }
@@ -78,13 +79,10 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
         dependencies: impl IntoIterator<Item = (N, E)>,
         cost: usize,
     ) {
-        assert!(!self.cost.contains_key(&key));
+        assert!(!self.dep_map.contains_key(&key));
 
         let mut my_dependencies = HashSet::default();
         for (dep, edge) in dependencies {
-            if self.completed.contains(&(dep.clone(), edge.clone())) {
-                continue;
-            }
             my_dependencies.insert((dep.clone(), edge.clone()));
             self.reverse_dep_map
                 .entry(dep)
@@ -95,29 +93,6 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
         }
         self.dep_map.insert(key.clone(), (my_dependencies, value));
         self.cost.insert(key, cost);
-    }
-
-    pub fn add_dependency(&mut self, key: &N, dependency: &N, edge: E) -> anyhow::Result<()> {
-        anyhow::ensure!(self.dep_map.contains_key(key), "consumer job has already started");
-        anyhow::ensure!(self.cost.contains_key(dependency), "dependency job has not been registered");
-        let requirement = (dependency.clone(), edge.clone());
-        if self.completed.contains(&requirement) || self.dep_map[key].0.contains(&requirement) {
-            return Ok(());
-        }
-        let mut pending = vec![key];
-        let mut visited = HashSet::default();
-        while let Some(node) = pending.pop() {
-            anyhow::ensure!(node != dependency, "new prerequisite would create a cycle");
-            if visited.insert(node) {
-                if let Some(outputs) = self.reverse_dep_map.get(node) {
-                    pending.extend(outputs.values().flatten());
-                }
-            }
-        }
-        self.dep_map.get_mut(key).unwrap().0.insert(requirement);
-        self.reverse_dep_map.entry(dependency.clone()).or_default()
-            .entry(edge).or_default().insert(key.clone());
-        Ok(())
     }
 
     /// All nodes have been added, calculate some internal metadata and prepare
@@ -204,15 +179,12 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// Returns the nodes that are now allowed to be dequeued as a result of
     /// finishing this node.
     pub fn finish(&mut self, node: &N, edge: &E) -> Vec<&N> {
-        let key = (node.clone(), edge.clone());
-        if !self.completed.insert(key.clone()) {
-            return Vec::new();
-        }
         // hashset<Node>
         let reverse_deps = self.reverse_dep_map.get(node).and_then(|map| map.get(edge));
         let Some(reverse_deps) = reverse_deps else {
             return Vec::new();
         };
+        let key = (node.clone(), edge.clone());
         let mut result = Vec::new();
         for dep in reverse_deps.iter() {
             let edges = &mut self.dep_map.get_mut(dep).unwrap().0;
@@ -228,27 +200,6 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
 #[cfg(test)]
 mod test {
     use super::DependencyQueue;
-
-    #[test]
-    fn discovered_prerequisite_keeps_ready_units_running() {
-        let mut q = DependencyQueue::new();
-        q.queue("host", (), [], 1);
-        q.queue("consumer", (), [("host", ())], 1);
-        q.queue_finished();
-        assert_eq!(q.dequeue().unwrap().0, "host");
-        q.queue("interface", (), [("host", ())], 1);
-        q.add_dependency(&"consumer", &"interface", ()).unwrap();
-        assert!(q.add_dependency(&"interface", &"consumer", ()).is_err());
-        q.queue_finished();
-        q.finish(&"host", &());
-        assert_eq!(q.dequeue().unwrap().0, "interface");
-        q.queue("unrelated", (), [("host", ())], 1);
-        q.queue_finished();
-        assert_eq!(q.dequeue().unwrap().0, "unrelated");
-        assert!(q.dequeue().is_none());
-        q.finish(&"interface", &());
-        assert_eq!(q.dequeue().unwrap().0, "consumer");
-    }
 
     #[test]
     fn deep_first_equal_cost() {
