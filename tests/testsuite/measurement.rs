@@ -1,0 +1,324 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+use crate::prelude::*;
+use cargo_test_support::{basic_manifest, paths, project, str};
+
+static MEASUREMENT_RUSTC: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn measurement_rustc() -> PathBuf {
+    let mut lock = MEASUREMENT_RUSTC
+        .get_or_init(|| Default::default())
+        .lock()
+        .unwrap();
+    if let Some(path) = &*lock {
+        return path.clone();
+    }
+    let p = project()
+        .at(paths::global_root().join("rustc-measurement-wrapper"))
+        .file(
+            "Cargo.toml",
+            &basic_manifest("rustc-measurement-wrapper", "1.0.0"),
+        )
+        .file(
+            "src/main.rs",
+            r#"
+            use std::io::{BufRead, BufReader};
+            use std::process::{Command, Stdio};
+
+            const INTERFACE_EMIT: &str = "--emit=measurement-interface,dep-info";
+
+            fn main() {
+                let args: Vec<String> = std::env::args()
+                    .skip(1)
+                    .flat_map(|arg| match arg.strip_prefix('@') {
+                        Some(path) => std::fs::read_to_string(path)
+                            .unwrap()
+                            .lines()
+                            .map(String::from)
+                            .collect(),
+                        None => vec![arg],
+                    })
+                    .collect();
+                let (rustc, rest) = args.split_first().unwrap();
+                let crate_name = rest
+                    .iter()
+                    .position(|arg| arg == "--crate-name")
+                    .map(|i| rest[i + 1].as_str())
+                    .unwrap_or_default();
+                let interface = rest.iter().any(|arg| arg == INTERFACE_EMIT);
+                let mut forwarded: Vec<String> = if crate_name.is_empty() {
+                    Vec::new()
+                } else {
+                    ["--check-cfg", "cfg(measurement_interface)"].map(String::from).to_vec()
+                };
+                let mut it = rest.iter();
+                while let Some(arg) = it.next() {
+                    match arg.as_str() {
+                        "-Z" | "--extern" => {
+                            let value = it.next().unwrap();
+                            if value != "unstable-options" && !value.starts_with("measurement,") {
+                                forwarded.extend([arg.clone(), value.clone()]);
+                            }
+                        }
+                        INTERFACE_EMIT => forwarded.extend(
+                            ["--emit=dep-info,link", "--cfg", "measurement_interface"]
+                                .map(String::from),
+                        ),
+                        "proc-macro" if interface => forwarded.push("rlib".to_string()),
+                        _ => forwarded.push(arg.clone()),
+                    }
+                }
+                let exports = std::env::var("MEASUREMENT_TEST_EXPORTS").unwrap_or_default();
+                let provided: Vec<String> = exports
+                    .split(',')
+                    .filter_map(|entry| entry.split_once('='))
+                    .filter(|(name, _)| *name == crate_name)
+                    .map(|(_, provider)| format!("\"{provider}\""))
+                    .collect();
+                let mut child = Command::new(rustc)
+                    .args(&forwarded)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let stderr = BufReader::new(child.stderr.take().unwrap());
+                for line in stderr.lines() {
+                    let line = line.unwrap();
+                    match line.strip_suffix('}') {
+                        Some(object)
+                            if !interface
+                                && !provided.is_empty()
+                                && line.starts_with('{')
+                                && line.contains("\"emit\":\"link\"") =>
+                        {
+                            eprintln!(
+                                "{object},\"measurement_exports\":[{}]}}",
+                                provided.join(",")
+                            )
+                        }
+                        _ => eprintln!("{line}"),
+                    }
+                }
+                std::process::exit(child.wait().unwrap().code().unwrap_or(1));
+            }
+            "#,
+        )
+        .build();
+    p.cargo("build").run();
+    let path = p.bin("rustc-measurement-wrapper");
+    *lock = Some(path.clone());
+    path
+}
+
+fn provider_project() -> cargo_test_support::Project {
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.0.1"
+                edition = "2015"
+
+                [dependencies]
+                foo = { path = "foo" }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "extern crate foo; fn main() { assert_eq!(foo::get(), 7); }",
+        )
+        .file(
+            "foo/Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+
+                [dependencies]
+                prov = { path = "../prov" }
+            "#,
+        )
+        .file(
+            "foo/src/lib.rs",
+            "extern crate prov; pub fn get() -> u64 { prov::work() }",
+        )
+        .file(
+            "prov/Cargo.toml",
+            r#"
+                [package]
+                name = "prov"
+                version = "0.0.1"
+                edition = "2015"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "prov/src/lib.rs",
+            r#"
+                extern crate proc_macro;
+
+                #[cfg(measurement_interface)]
+                pub fn work() -> u64 { 7 }
+
+                #[cfg(not(measurement_interface))]
+                #[proc_macro]
+                pub fn work(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                    "7".parse().unwrap()
+                }
+            "#,
+        )
+        .build()
+}
+
+#[cargo_test]
+fn proc_macro_without_providers_links_host_dylib() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+
+                [dependencies]
+                noop = { path = "noop" }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "#[macro_use] extern crate noop; #[derive(Noop)] pub struct X;",
+        )
+        .file(
+            "noop/Cargo.toml",
+            r#"
+                [package]
+                name = "noop"
+                version = "0.0.1"
+                edition = "2015"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "noop/src/lib.rs",
+            r#"
+                extern crate proc_macro;
+                use proc_macro::TokenStream;
+
+                #[proc_macro_derive(Noop)]
+                pub fn noop(_input: TokenStream) -> TokenStream {
+                    "".parse().unwrap()
+                }
+            "#,
+        )
+        .build();
+
+    let graph = p
+        .cargo("build --unit-graph -Zunstable-options")
+        .masquerade_as_nightly_cargo(&["unit-graph"])
+        .run_json();
+    let units = graph["units"].as_array().unwrap();
+    let index = |name: &str, mode: &str| {
+        units
+            .iter()
+            .position(|unit| unit["target"]["name"] == name && unit["mode"] == mode)
+            .unwrap_or_else(|| panic!("no {mode} unit of {name} in {graph}"))
+    };
+    let deps = |unit: usize| -> Vec<u64> {
+        units[unit]["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dep| dep["index"].as_u64().unwrap())
+            .collect()
+    };
+    let host = index("noop", "build") as u64;
+    let interface = index("noop", "measurement-interface");
+    assert_eq!(deps(interface), [host]);
+    let mut foo_deps = deps(index("foo", "build"));
+    foo_deps.sort_unstable();
+    let mut expected = [host, interface as u64];
+    expected.sort_unstable();
+    assert_eq!(foo_deps, expected);
+
+    p.cargo("build -v")
+        .with_stderr_line_without(
+            &[
+                "[RUNNING] `rustc --crate-name foo ",
+                "--extern noop=[ROOT]/foo/target/debug/deps/",
+            ],
+            &[".rlib", "measurement", "unstable-options"],
+        )
+        .with_stderr_does_not_contain("[..]--emit=measurement-interface[..]")
+        .run();
+
+    p.cargo("build -v")
+        .with_stderr_data(str![[r#"
+[FRESH] noop v0.0.1 ([ROOT]/foo/noop)
+[FRESH] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn proc_macro_providers_give_dependents_the_interface() {
+    let p = provider_project();
+
+    p.cargo("run -v --target")
+        .arg(cargo_test_support::rustc_host())
+        .env("RUSTC_WRAPPER", measurement_rustc())
+        .env("MEASUREMENT_TEST_EXPORTS", "prov=Cost")
+        .with_stderr_line_without(
+            &[
+                "[RUNNING] `[..]rustc-measurement-wrapper[EXE] rustc --crate-name prov ",
+                "--crate-type proc-macro --emit=dep-info,link -C prefer-dynamic ",
+            ],
+            &["--target"],
+        )
+        .with_stderr_line_without(
+            &[
+                "[RUNNING] `[..]rustc-measurement-wrapper[EXE] rustc --crate-name prov ",
+                "--crate-type proc-macro --emit=measurement-interface,dep-info ",
+                "--target [HOST_TARGET] ",
+            ],
+            &["prefer-dynamic", "--extern prov"],
+        )
+        .with_stderr_line_without(
+            &[
+                "[RUNNING] `[..]rustc-measurement-wrapper[EXE] rustc --crate-name foo ",
+                "--extern prov=[ROOT]/foo/target/[HOST_TARGET]/debug/deps/libprov-[HASH].rlib ",
+                "-Z unstable-options --extern 'measurement,noprelude:prov=[ROOT]/foo/target/debug/deps/",
+            ],
+            &[],
+        )
+        .with_stderr_line_without(
+            &[
+                "[RUNNING] `[..]rustc-measurement-wrapper[EXE] rustc --crate-name app ",
+                "-Z unstable-options --extern 'measurement,noprelude:prov=[ROOT]/foo/target/debug/deps/",
+            ],
+            &["--extern prov="],
+        )
+        .run();
+
+    p.cargo("build -v --target")
+        .arg(cargo_test_support::rustc_host())
+        .env("RUSTC_WRAPPER", measurement_rustc())
+        .env("MEASUREMENT_TEST_EXPORTS", "prov=Cost")
+        .with_stderr_data(str![[r#"
+[FRESH] prov v0.0.1 ([ROOT]/foo/prov)
+[FRESH] foo v0.0.1 ([ROOT]/foo/foo)
+[FRESH] app v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}

@@ -130,6 +130,7 @@ mod lockfile_path;
 mod login;
 mod logout;
 mod lto;
+mod measurement;
 mod member_discovery;
 mod member_errors;
 mod message_format;
