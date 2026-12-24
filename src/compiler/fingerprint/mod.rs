@@ -438,9 +438,15 @@ enum FingerprintComparison {
     },
 }
 
-pub(super) fn measurement_export_path(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<PathBuf> {
-    (unit.target.proc_macro() && unit.mode == crate::compiler::CompileMode::Build)
-        .then(|| build_runner.files().fingerprint_file_path(unit, "measurement-exports-"))
+pub(super) fn measurement_export_path(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<PathBuf> {
+    (unit.target.proc_macro() && unit.mode == crate::compiler::CompileMode::Build).then(|| {
+        build_runner
+            .files()
+            .fingerprint_file_path(unit, "measurement-exports-")
+    })
 }
 
 fn measurement_export_fingerprint(path: &Path) -> CargoResult<LocalFingerprint> {
@@ -448,7 +454,9 @@ fn measurement_export_fingerprint(path: &Path) -> CargoResult<LocalFingerprint> 
         .with_context(|| format!("failed to read measurement exports from {}", path.display()))?;
     let exports: Vec<String> = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid measurement exports in {}", path.display()))?;
-    Ok(LocalFingerprint::Precalculated(serde_json::to_string(&exports)?))
+    Ok(LocalFingerprint::Precalculated(serde_json::to_string(
+        &exports,
+    )?))
 }
 
 /// Determines if a [`Unit`] is up-to-date, and if not prepares necessary work to

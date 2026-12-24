@@ -341,9 +341,16 @@ fn rustc(
     let artifact = unit.artifact;
     let measurement_export_file = fingerprint::measurement_export_path(build_runner, unit);
     if measurement_export_file.is_some() {
-        let mut link_outputs = outputs.iter().filter(|file| file.flavor == FileFlavor::Linkable);
-        let output = link_outputs.next().context("missing proc-macro library output")?;
-        anyhow::ensure!(link_outputs.next().is_none(), "multiple proc-macro library outputs");
+        let mut link_outputs = outputs
+            .iter()
+            .filter(|file| file.flavor == FileFlavor::Linkable);
+        let output = link_outputs
+            .next()
+            .context("missing proc-macro library output")?;
+        anyhow::ensure!(
+            link_outputs.next().is_none(),
+            "multiple proc-macro library outputs"
+        );
         output_options.measurement_artifact = Some(output.path.clone());
     }
     let sbom_files = build_runner.sbom_output_files(unit)?;
@@ -514,8 +521,9 @@ fn rustc(
                 format!("rustc did not report the linked proc-macro artifact for {name}")
             })?;
             let contents = serde_json::to_vec(&exports)?;
-            paths::write_atomic(&path, &contents)
-                .with_context(|| format!("failed to record measurement exports at {}", path.display()))?;
+            paths::write_atomic(&path, &contents).with_context(|| {
+                format!("failed to record measurement exports at {}", path.display())
+            })?;
         }
         if rustc_dep_info_loc.exists() {
             fingerprint::translate_dep_info(
@@ -2331,10 +2339,25 @@ fn on_stderr_line_inner(
         }
         if options.measurement_artifact.as_deref() == Some(Path::new(artifact.artifact.as_ref())) {
             let linked: LinkNotification = serde_json::from_str(compiler_message.get())
-                .with_context(|| format!("invalid proc-macro artifact notification for {}", artifact.artifact))?;
-            anyhow::ensure!(linked.emit == "link", "expected proc-macro link notification for {}", artifact.artifact);
-            anyhow::ensure!(options.measurement_exports.replace(linked.measurement_exports).is_none(),
-                "rustc reported multiple proc-macro link notifications for {}", artifact.artifact);
+                .with_context(|| {
+                    format!(
+                        "invalid proc-macro artifact notification for {}",
+                        artifact.artifact
+                    )
+                })?;
+            anyhow::ensure!(
+                linked.emit == "link",
+                "expected proc-macro link notification for {}",
+                artifact.artifact
+            );
+            anyhow::ensure!(
+                options
+                    .measurement_exports
+                    .replace(linked.measurement_exports)
+                    .is_none(),
+                "rustc reported multiple proc-macro link notifications for {}",
+                artifact.artifact
+            );
         }
         if artifact.artifact.ends_with(".rmeta") {
             debug!("looks like metadata finished early!");
