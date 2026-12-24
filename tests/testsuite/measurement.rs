@@ -7,24 +7,29 @@ use cargo_test_support::registry::Package;
 use cargo_test_support::{basic_manifest, paths, project, str};
 
 static MEASUREMENT_RUSTC: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static MEASUREMENT_RUSTDOC: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
-fn measurement_rustc() -> PathBuf {
-    let mut lock = MEASUREMENT_RUSTC
-        .get_or_init(|| Default::default())
-        .lock()
-        .unwrap();
+fn wrapper(built: &OnceLock<Mutex<Option<PathBuf>>>, name: &str, main: &str) -> PathBuf {
+    let mut lock = built.get_or_init(|| Default::default()).lock().unwrap();
     if let Some(path) = &*lock {
         return path.clone();
     }
     let p = project()
-        .at(paths::global_root().join("rustc-measurement-wrapper"))
-        .file(
-            "Cargo.toml",
-            &basic_manifest("rustc-measurement-wrapper", "1.0.0"),
-        )
-        .file(
-            "src/main.rs",
-            r#"
+        .at(paths::global_root().join(name))
+        .file("Cargo.toml", &basic_manifest(name, "1.0.0"))
+        .file("src/main.rs", main)
+        .build();
+    p.cargo("build").run();
+    let path = p.bin(name);
+    *lock = Some(path.clone());
+    path
+}
+
+fn measurement_rustc() -> PathBuf {
+    wrapper(
+        &MEASUREMENT_RUSTC,
+        "rustc-measurement-wrapper",
+        r#"
             use std::io::{BufRead, BufReader};
             use std::process::{Command, Stdio};
 
@@ -107,12 +112,37 @@ fn measurement_rustc() -> PathBuf {
                 std::process::exit(child.wait().unwrap().code().unwrap_or(1));
             }
             "#,
-        )
-        .build();
-    p.cargo("build").run();
-    let path = p.bin("rustc-measurement-wrapper");
-    *lock = Some(path.clone());
-    path
+    )
+}
+
+/// A `RUSTDOC` that takes `-Z measurement-workspace` (it answers cargo's probe) and runs the
+/// stock rustdoc without it.
+fn measurement_rustdoc() -> PathBuf {
+    wrapper(
+        &MEASUREMENT_RUSTDOC,
+        "rustdoc-measurement-wrapper",
+        r#"
+            fn main() {
+                let mut forwarded = Vec::new();
+                let mut args = std::env::args().skip(1);
+                while let Some(arg) = args.next() {
+                    if arg == "-Z" {
+                        let value = args.next().unwrap();
+                        if !value.starts_with("measurement-workspace=") {
+                            forwarded.extend([arg, value]);
+                        }
+                    } else {
+                        forwarded.push(arg);
+                    }
+                }
+                let status = std::process::Command::new("rustdoc")
+                    .args(&forwarded)
+                    .status()
+                    .unwrap();
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            "#,
+    )
 }
 
 fn provider_project() -> cargo_test_support::Project {
@@ -177,6 +207,18 @@ fn provider_project() -> cargo_test_support::Project {
             "#,
         )
         .build()
+}
+
+/// The word after `prefix` in a `[RUNNING]` line.
+fn word_after(line: &str, prefix: &str) -> String {
+    let start = line
+        .find(prefix)
+        .unwrap_or_else(|| panic!("no {prefix} in {line}"));
+    line[start + prefix.len()..]
+        .split([' ', '`'])
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 #[cargo_test]
@@ -363,14 +405,6 @@ fn every_unit_names_the_workspace_crates() {
         .lines()
         .filter(|line| line.contains(" rustc --crate-name "))
         .collect();
-    let word_after = |line: &str, prefix: &str| -> String {
-        let start = line.find(prefix).unwrap_or_else(|| panic!("no {prefix} in {line}"));
-        line[start + prefix.len()..]
-            .split([' ', '`'])
-            .next()
-            .unwrap()
-            .to_string()
-    };
     let mut members: Vec<String> = units
         .iter()
         .filter(|line| !line.contains("/registry/"))
@@ -390,4 +424,59 @@ fn every_unit_names_the_workspace_crates() {
         let unquoted = line.replace('\'', "");
         assert!(unquoted.contains(&expected), "{expected} missing in {line}");
     }
+}
+
+#[cargo_test]
+fn doctests_name_the_workspace_crates() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+
+                [dependencies]
+                bar = { path = "bar" }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "/// ```\n/// foo::f();\n/// ```\npub fn f() { bar::g() }",
+        )
+        .file("bar/Cargo.toml", &basic_manifest("bar", "0.0.1"))
+        .file("bar/src/lib.rs", "pub fn g() {}")
+        .build();
+
+    let output = p
+        .cargo("test -v --doc")
+        .env("RUSTC_WRAPPER", measurement_rustc())
+        .env("RUSTDOC", measurement_rustdoc())
+        .run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let mut members: Vec<String> = stderr
+        .lines()
+        .filter(|line| line.contains(" rustc --crate-name "))
+        .map(|line| {
+            format!(
+                "{}={}",
+                word_after(line, "--crate-name "),
+                word_after(line, "-C metadata=")
+            )
+        })
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members.len(), 2, "{stderr}");
+    let expected = format!("-Z measurement-workspace={}", members.join(","));
+    let doctests: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("rustdoc-measurement-wrapper") && line.contains(" --test "))
+        .collect();
+    assert_eq!(doctests.len(), 1, "{stderr}");
+    assert!(
+        doctests[0].replace('\'', "").contains(&expected),
+        "{expected} missing in {}",
+        doctests[0]
+    );
 }
