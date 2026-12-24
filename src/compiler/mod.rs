@@ -57,7 +57,7 @@ pub mod unused_deps;
 use crate::util::data_structures::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
@@ -339,6 +339,9 @@ fn rustc(
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let is_local = unit.is_local();
     let artifact = unit.artifact;
+    let measurement_externs = MeasurementExterns::new(build_runner, unit)?;
+    let measurement_interface_exports =
+        fingerprint::measurement_interface_exports(build_runner, unit);
     let measurement_export_file = fingerprint::measurement_export_path(build_runner, unit);
     if measurement_export_file.is_some() {
         let mut link_outputs = outputs
@@ -419,6 +422,14 @@ fn rustc(
             }
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
+
+        if let Some(exports) = &measurement_interface_exports {
+            if fingerprint::read_measurement_exports(exports)?.is_empty() {
+                return Ok(());
+            }
+        }
+        let args = measurement_externs.apply(rustc.get_args().cloned().collect())?;
+        rustc.args_replace(&args);
 
         for output in outputs.iter() {
             // If there is both an rmeta and rlib, rustc will prefer to use the
@@ -674,6 +685,9 @@ fn link_targets(
     unit: &Unit,
     fresh: bool,
 ) -> CargoResult<Work> {
+    if unit.mode.is_measurement_interface() {
+        return Ok(Work::noop());
+    }
     let bcx = build_runner.bcx;
     let outputs = build_runner.outputs(unit)?;
     let export_dir = build_runner.files().export_dir();
@@ -1343,6 +1357,8 @@ fn build_base_args(
 
     if unit.mode.is_check() {
         cmd.arg("--emit=dep-info,metadata");
+    } else if unit.mode.is_measurement_interface() {
+        cmd.arg("--emit=measurement-interface,dep-info");
     } else if !build_runner.bcx.gctx.should_embed_metadata() {
         // Nightly rustc supports the -Zembed-metadata=no flag, which tells it to avoid including
         // full metadata in rlib/dylib artifacts, to save space on disk. In this case, metadata
@@ -1370,7 +1386,7 @@ fn build_base_args(
         }
     }
 
-    let prefer_dynamic = (unit.target.for_host() && !unit.target.is_custom_build())
+    let prefer_dynamic = (unit.runs_on_host() && !unit.target.is_custom_build())
         || (contains_dy_lib && !build_runner.is_primary_package(unit));
     if prefer_dynamic {
         cmd.arg("-C").arg("prefer-dynamic");
@@ -1840,69 +1856,17 @@ pub fn extern_args(
     let no_embed_metadata = !build_runner.bcx.gctx.should_embed_metadata();
     let public_dependency_enabled = is_public_dependency_enabled(build_runner, unit);
 
-    // Closure to add one dependency to `result`.
-    let mut link_to = |dep: &UnitDep,
-                       extern_crate_name: InternedString,
-                       noprelude: bool,
-                       nounused: bool|
-     -> CargoResult<()> {
-        let mut value = OsString::new();
-        let mut opts = Vec::new();
-        if !dep.public && unit.target.is_lib() && public_dependency_enabled {
-            opts.push("priv");
-            *unstable_opts = true;
-        }
-        if noprelude {
-            opts.push("noprelude");
-            *unstable_opts = true;
-        }
-        if nounused {
-            opts.push("nounused");
-            *unstable_opts = true;
-        }
-        if !opts.is_empty() {
-            value.push(opts.join(","));
-            value.push(":");
-        }
-        value.push(extern_crate_name.as_str());
-        value.push("=");
-
-        let mut pass = |file| {
-            let mut value = value.clone();
-            value.push(file);
-            result.push(OsString::from("--extern"));
-            result.push(value);
-        };
-
-        let outputs = build_runner.outputs(&dep.unit)?;
-
-        if build_runner.only_requires_rmeta(unit, &dep.unit) || dep.unit.mode.is_check() {
-            // Example: rlib dependency for an rlib, rmeta is all that is required.
-            let output = outputs
-                .iter()
-                .find(|output| output.flavor == FileFlavor::Rmeta)
-                .expect("failed to find rmeta dep for pipelined dep");
-            pass(&output.path);
-        } else {
-            // Example: a bin needs `rlib` for dependencies, it cannot use rmeta.
-            for output in outputs.iter() {
-                if output.flavor == FileFlavor::Linkable {
-                    pass(&output.path);
-                }
-                // If we use -Zembed-metadata=no, we also need to pass the path to the
-                // corresponding .rmeta file to the linkable artifact, because the
-                // normal dependency (rlib) doesn't contain the full metadata.
-                else if no_embed_metadata && output.flavor == FileFlavor::Rmeta {
-                    pass(&output.path);
-                }
-            }
-        }
-        Ok(())
-    };
-
     for dep in deps {
-        if dep.unit.target.is_linkable() && !dep.unit.mode.is_doc() {
-            link_to(dep, dep.extern_crate_name, dep.noprelude, dep.nounused)?;
+        if dep.unit.target.is_linkable()
+            && !dep.unit.mode.is_doc()
+            && !is_measurement_dep(unit, &dep.unit)
+        {
+            let value = extern_name_value(dep, unit, public_dependency_enabled, unstable_opts);
+            for file in extern_files(build_runner, unit, &dep.unit, no_embed_metadata)? {
+                let mut value = value.clone();
+                value.push(file);
+                result.extend([OsString::from("--extern"), value]);
+            }
         }
     }
     if unit.target.proc_macro() {
@@ -1914,6 +1878,230 @@ pub fn extern_args(
     Ok(result)
 }
 
+fn extern_files(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    dep: &Unit,
+    no_embed_metadata: bool,
+) -> CargoResult<Vec<PathBuf>> {
+    let outputs = build_runner.outputs(dep)?;
+    if build_runner.only_requires_rmeta(unit, dep) || dep.mode.is_check() {
+        // Example: rlib dependency for an rlib, rmeta is all that is required.
+        let output = outputs
+            .iter()
+            .find(|output| output.flavor == FileFlavor::Rmeta)
+            .expect("failed to find rmeta dep for pipelined dep");
+        Ok(vec![output.path.clone()])
+    } else {
+        // Example: a bin needs `rlib` for dependencies, it cannot use rmeta.
+        // If we use -Zembed-metadata=no, we also need to pass the path to the
+        // corresponding .rmeta file to the linkable artifact, because the
+        // normal dependency (rlib) doesn't contain the full metadata.
+        Ok(outputs
+            .iter()
+            .filter(|output| {
+                output.flavor == FileFlavor::Linkable
+                    || (no_embed_metadata && output.flavor == FileFlavor::Rmeta)
+            })
+            .map(|output| output.path.clone())
+            .collect())
+    }
+}
+
+fn extern_name_value(
+    dep: &UnitDep,
+    unit: &Unit,
+    public_dependency_enabled: bool,
+    unstable_opts: &mut bool,
+) -> OsString {
+    let mut value = OsString::new();
+    let mut opts = Vec::new();
+    if !dep.public && unit.target.is_lib() && public_dependency_enabled {
+        opts.push("priv");
+        *unstable_opts = true;
+    }
+    if dep.noprelude {
+        opts.push("noprelude");
+        *unstable_opts = true;
+    }
+    if dep.nounused {
+        opts.push("nounused");
+        *unstable_opts = true;
+    }
+    if !opts.is_empty() {
+        value.push(opts.join(","));
+        value.push(":");
+    }
+    value.push(dep.extern_crate_name.as_str());
+    value.push("=");
+    value
+}
+
+fn is_measurement_dep(unit: &Unit, dep: &Unit) -> bool {
+    dep.mode.is_measurement_interface()
+        || (unit.mode.is_measurement_interface() && dep.pkg == unit.pkg)
+}
+
+fn linkable_output(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<PathBuf> {
+    let outputs = build_runner.outputs(unit)?;
+    let mut linkable = outputs
+        .iter()
+        .filter(|output| output.flavor == FileFlavor::Linkable);
+    let output = linkable
+        .next()
+        .with_context(|| format!("no linkable output for {}", unit.pkg))?;
+    anyhow::ensure!(
+        linkable.next().is_none(),
+        "multiple linkable outputs for {}",
+        unit.pkg
+    );
+    Ok(output.path.clone())
+}
+
+fn has_measurement_exports(exports: &Path) -> CargoResult<bool> {
+    Ok(!fingerprint::read_measurement_exports(exports)?.is_empty())
+}
+
+struct MeasurementDirect {
+    host: Vec<OsString>,
+    interface: Vec<OsString>,
+    exports: PathBuf,
+}
+
+struct MeasurementProvider {
+    crate_name: String,
+    dylib: PathBuf,
+    exports: PathBuf,
+}
+
+pub struct MeasurementExterns {
+    direct: Vec<MeasurementDirect>,
+    providers: Vec<MeasurementProvider>,
+}
+
+impl MeasurementExterns {
+    pub fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Self> {
+        let mut externs = MeasurementExterns {
+            direct: Vec::new(),
+            providers: Vec::new(),
+        };
+        if unit.mode.is_measurement_interface() {
+            return Ok(externs);
+        }
+        let public_dependency_enabled = is_public_dependency_enabled(build_runner, unit);
+        let no_embed_metadata = !build_runner.bcx.gctx.should_embed_metadata();
+        let mut unstable_opts = false;
+        let values = |dep: &UnitDep, files: Vec<PathBuf>, unstable_opts: &mut bool| {
+            let value = extern_name_value(dep, unit, public_dependency_enabled, unstable_opts);
+            files
+                .into_iter()
+                .map(|file| {
+                    let mut value = value.clone();
+                    value.push(file);
+                    value
+                })
+                .collect()
+        };
+        for dep in build_runner.unit_deps(unit) {
+            if dep.unit.mode.is_measurement_interface() {
+                let host = fingerprint::measurement_host(build_runner, &dep.unit);
+                externs.direct.push(MeasurementDirect {
+                    host: values(
+                        dep,
+                        extern_files(build_runner, unit, host, no_embed_metadata)?,
+                        &mut unstable_opts,
+                    ),
+                    interface: values(
+                        dep,
+                        extern_files(build_runner, unit, &dep.unit, no_embed_metadata)?,
+                        &mut unstable_opts,
+                    ),
+                    exports: fingerprint::measurement_interface_exports(build_runner, &dep.unit)
+                        .expect("measurement interface unit"),
+                });
+            }
+        }
+        let mut interfaces = BTreeSet::new();
+        let mut visited = HashSet::default();
+        let mut stack = vec![unit];
+        while let Some(current) = stack.pop() {
+            for dep in build_runner.unit_deps(current) {
+                if dep.unit.mode.is_measurement_interface() {
+                    interfaces.insert(&dep.unit);
+                } else if !dep.unit.runs_on_host()
+                    && !dep.unit.mode.is_run_custom_build()
+                    && visited.insert(&dep.unit)
+                {
+                    stack.push(&dep.unit);
+                }
+            }
+        }
+        for interface in interfaces {
+            externs.providers.push(MeasurementProvider {
+                crate_name: interface.target.crate_name(),
+                dylib: linkable_output(
+                    build_runner,
+                    fingerprint::measurement_host(build_runner, interface),
+                )?,
+                exports: fingerprint::measurement_interface_exports(build_runner, interface)
+                    .expect("measurement interface unit"),
+            });
+        }
+        Ok(externs)
+    }
+
+    pub fn apply(&self, args: Vec<OsString>) -> CargoResult<Vec<OsString>> {
+        let mut interfaces = Vec::new();
+        for direct in &self.direct {
+            if has_measurement_exports(&direct.exports)? {
+                interfaces.push(direct);
+            }
+        }
+        let mut replaced = vec![false; interfaces.len()];
+        let mut result = Vec::with_capacity(args.len());
+        let mut args = args.into_iter().peekable();
+        while let Some(arg) = args.next() {
+            let direct = (arg == "--extern")
+                .then(|| args.peek())
+                .flatten()
+                .and_then(|value| {
+                    interfaces
+                        .iter()
+                        .position(|direct| direct.host.contains(value))
+                });
+            match direct {
+                Some(index) => {
+                    args.next();
+                    if !std::mem::replace(&mut replaced[index], true) {
+                        for value in &interfaces[index].interface {
+                            result.extend([OsString::from("--extern"), value.clone()]);
+                        }
+                    }
+                }
+                None => result.push(arg),
+            }
+        }
+        anyhow::ensure!(
+            replaced.iter().all(|replaced| *replaced),
+            "a proc-macro dependency with measurement providers was not passed to rustc"
+        );
+        let mut providers = Vec::new();
+        for provider in &self.providers {
+            if has_measurement_exports(&provider.exports)? {
+                let mut value =
+                    OsString::from(format!("measurement,noprelude:{}=", provider.crate_name));
+                value.push(&provider.dylib);
+                providers.extend([OsString::from("--extern"), value]);
+            }
+        }
+        if !providers.is_empty() {
+            result.extend(["-Z", "unstable-options"].map(OsString::from));
+            result.extend(providers);
+        }
+        Ok(result)
+    }
+}
+
 /// Adds `-C linker=<path>` if specified.
 fn add_codegen_linker(
     cmd: &mut ProcessBuilder,
@@ -1921,7 +2109,7 @@ fn add_codegen_linker(
     unit: &Unit,
     target_applies_to_host: bool,
 ) {
-    let linker = if unit.target.for_host() && !target_applies_to_host {
+    let linker = if unit.runs_on_host() && !target_applies_to_host {
         build_runner
             .compilation
             .host_linker()

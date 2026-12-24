@@ -449,14 +449,75 @@ pub(super) fn measurement_export_path(
     })
 }
 
-fn measurement_export_fingerprint(path: &Path) -> CargoResult<LocalFingerprint> {
+pub(super) fn measurement_interface_exports(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<PathBuf> {
+    unit.mode.is_measurement_interface().then(|| {
+        measurement_export_path(build_runner, measurement_host(build_runner, unit))
+            .expect("measurement interface depends on a proc-macro host build")
+    })
+}
+
+pub(super) fn measurement_host<'a>(
+    build_runner: &'a BuildRunner<'_, '_>,
+    interface: &Unit,
+) -> &'a Unit {
+    &build_runner
+        .unit_deps(interface)
+        .iter()
+        .find(|dep| dep.unit.pkg == interface.pkg && dep.unit.target == interface.target)
+        .expect("measurement interface depends on its host unit")
+        .unit
+}
+
+pub(super) fn read_measurement_exports(path: &Path) -> CargoResult<Vec<String>> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read measurement exports from {}", path.display()))?;
-    let exports: Vec<String> = serde_json::from_slice(&bytes)
-        .with_context(|| format!("invalid measurement exports in {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid measurement exports in {}", path.display()))
+}
+
+fn measurement_export_fingerprint(path: &Path) -> CargoResult<LocalFingerprint> {
     Ok(LocalFingerprint::Precalculated(serde_json::to_string(
-        &exports,
+        &read_measurement_exports(path)?,
     )?))
+}
+
+fn measurement_interface_local(
+    exports: &[String],
+    dep_info: &DepInfoLocation,
+) -> Vec<LocalFingerprint> {
+    if exports.is_empty() {
+        Vec::new()
+    } else {
+        vec![dep_info.local()]
+    }
+}
+
+struct DepInfoLocation {
+    dep_info: PathBuf,
+    checksum: bool,
+}
+
+impl DepInfoLocation {
+    fn new(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Self {
+        let dep_info = dep_info_loc(build_runner, unit);
+        DepInfoLocation {
+            dep_info: dep_info
+                .strip_prefix(build_root(build_runner))
+                .unwrap()
+                .to_path_buf(),
+            checksum: build_runner.bcx.gctx.cli_unstable().checksum_freshness,
+        }
+    }
+
+    fn local(&self) -> LocalFingerprint {
+        LocalFingerprint::CheckDepInfo {
+            dep_info: self.dep_info.clone(),
+            checksum: self.checksum,
+        }
+    }
 }
 
 /// Determines if a [`Unit`] is up-to-date, and if not prepares necessary work to
@@ -601,6 +662,14 @@ pub fn prepare_target(
                 *fingerprint.local.lock().unwrap() = new_local;
             }
 
+            write_fingerprint(&loc, &fingerprint)
+        })
+    } else if let Some(path) = measurement_interface_exports(build_runner, unit) {
+        let dep_info = DepInfoLocation::new(build_runner, unit);
+        Work::new(move |_| {
+            let exports = read_measurement_exports(&path)?;
+            *fingerprint.local.lock().unwrap() = measurement_interface_local(&exports, &dep_info);
+            fingerprint.clear_memoized();
             write_fingerprint(&loc, &fingerprint)
         })
     } else if let Some(path) = measurement_export_path(build_runner, unit) {
@@ -1620,7 +1689,6 @@ fn calculate_normal(
     };
 
     // Afterwards calculate our own fingerprint information.
-    let build_root = build_root(build_runner);
     let is_any_doc_gen = unit.mode.is_doc() || unit.mode.is_doc_scrape();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
     let mut local = if is_any_doc_gen && !rustdoc_depinfo_enabled {
@@ -1633,12 +1701,7 @@ fn calculate_normal(
         })?;
         vec![LocalFingerprint::Precalculated(fingerprint)]
     } else {
-        let dep_info = dep_info_loc(build_runner, unit);
-        let dep_info = dep_info.strip_prefix(&build_root).unwrap().to_path_buf();
-        vec![LocalFingerprint::CheckDepInfo {
-            dep_info,
-            checksum: build_runner.bcx.gctx.cli_unstable().checksum_freshness,
-        }]
+        vec![DepInfoLocation::new(build_runner, unit).local()]
     };
 
     // Figure out what the outputs of our unit is, and we'll be storing them
@@ -1655,6 +1718,18 @@ fn calculate_normal(
             local.push(measurement_export_fingerprint(&path)?);
         }
         outputs.push(path);
+    }
+
+    if let Some(path) = measurement_interface_exports(build_runner, unit) {
+        let exports = if path.try_exists()? {
+            read_measurement_exports(&path)?
+        } else {
+            Vec::new()
+        };
+        local = measurement_interface_local(&exports, &DepInfoLocation::new(build_runner, unit));
+        if exports.is_empty() {
+            outputs = vec![build_runner.files().fingerprint_file_path(unit, "")];
+        }
     }
 
     // Fill out a bunch more information that we'll be tracking typically
@@ -1687,7 +1762,7 @@ fn calculate_normal(
             }),
     ));
     let mut config = StableHasher::new();
-    let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {
+    let linker = if unit.runs_on_host() && !build_runner.bcx.gctx.target_applies_to_host()? {
         build_runner.compilation.host_linker()
     } else {
         build_runner.compilation.target_linker(unit.kind)

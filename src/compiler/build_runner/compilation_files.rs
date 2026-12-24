@@ -598,7 +598,10 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     flavor: FileFlavor::Normal,
                 }]
             }
-            CompileMode::Test | CompileMode::Build | CompileMode::Check { .. } => {
+            CompileMode::Test
+            | CompileMode::Build
+            | CompileMode::Check { .. }
+            | CompileMode::MeasurementInterface => {
                 let mut outputs = self.calc_outputs_rustc(unit, bcx)?;
                 if bcx.build_config.sbom && bcx.gctx.cli_unstable().sbom {
                     let sbom_files: Vec<_> = outputs

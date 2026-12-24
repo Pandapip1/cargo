@@ -372,6 +372,7 @@ fn clean_specs(
                     CompileMode::Build,
                     CompileMode::Test,
                     CompileMode::Check { test: false },
+                    CompileMode::MeasurementInterface,
                 ] {
                     for (compile_kind, layout) in &layouts {
                         let triple = target_data.short_name(compile_kind);

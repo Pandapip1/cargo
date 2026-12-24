@@ -298,6 +298,7 @@ fn compute_deps(
 
     let mut ret = Vec::new();
     let mut dev_deps = Vec::new();
+    let mut interface_deps = Vec::new();
     for (dep_pkg_id, deps) in state.deps(unit, unit_for) {
         let Some(dep_lib) = calc_artifact_deps(unit, unit_for, dep_pkg_id, &deps, state, &mut ret)?
         else {
@@ -310,6 +311,7 @@ fn compute_deps(
         let manifest_deps = deps.iter().map(|d| (*d).clone()).collect::<Vec<_>>();
 
         let start = ret.len();
+        let interface_manifest_deps = manifest_deps.clone();
         if state.gctx.cli_unstable().dual_proc_macros
             && dep_lib.proc_macro()
             && !unit.kind.is_host()
@@ -352,6 +354,22 @@ fn compute_deps(
             )?;
             ret.push(unit_dep);
         }
+        if dep_lib.proc_macro() && !unit_for.is_for_host() {
+            let host = ret.last().expect("proc-macro host unit").clone();
+            let interface = new_unit_dep(
+                state,
+                unit,
+                dep_pkg,
+                dep_lib,
+                Some(interface_manifest_deps),
+                unit_for.for_measurement_interface(),
+                unit.kind,
+                CompileMode::MeasurementInterface,
+                IS_NO_ARTIFACT_DEP,
+            )?;
+            interface_deps.push((interface.unit.clone(), host));
+            ret.push(interface);
+        }
 
         // If the unit added was a dev-dependency unit, then record that in the
         // dev-dependencies array. We'll add this to
@@ -364,6 +382,12 @@ fn compute_deps(
         }
     }
     state.dev_dependency_edges.extend(dev_deps);
+    for (interface, host) in interface_deps {
+        state
+            .unit_dependencies
+            .entry(interface)
+            .or_insert_with(|| vec![host]);
+    }
 
     // If this target is a build script, then what we've collected so far is
     // all we need. If this isn't a build script, then it depends on the

@@ -1209,6 +1209,14 @@ impl UnitFor {
         }
     }
 
+    pub fn for_measurement_interface(self) -> UnitFor {
+        UnitFor {
+            host_features: true,
+            artifact_target_for_features: None,
+            ..self
+        }
+    }
+
     pub fn for_custom_build(self) -> UnitFor {
         UnitFor {
             host: true,

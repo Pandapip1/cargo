@@ -150,6 +150,10 @@ impl UnitInner {
         self.mode.is_any_test() || self.target.kind().requires_upstream_objects()
     }
 
+    pub fn runs_on_host(&self) -> bool {
+        self.target.for_host() && !self.mode.is_measurement_interface()
+    }
+
     /// Returns whether compilation of this unit could benefit from splitting metadata
     /// into a .rmeta file.
     pub fn benefits_from_no_embed_metadata(&self) -> bool {

@@ -52,7 +52,7 @@ pub fn generate(bcx: &BuildContext<'_, '_>) -> CargoResult<HashMap<Unit, Lto>> {
             profiles::Lto::Off => Lto::Off,
             _ => {
                 let crate_types = unit.target.rustc_crate_types();
-                if unit.target.for_host() {
+                if unit.runs_on_host() {
                     Lto::OnlyObject
                 } else if needs_object(&crate_types) {
                     lto_when_needs_object(&crate_types)
@@ -99,6 +99,7 @@ fn calculate(
         // Note: Doctest ignores LTO, but for now we'll compute it as-if it is
         // a Bin, in case it is ever supported in the future.
         CompileMode::Test | CompileMode::Doctest => vec![CrateType::Bin],
+        CompileMode::MeasurementInterface => vec![CrateType::Rlib],
         // Notes on other modes:
         // - Check: Treat as the underlying type, it doesn't really matter.
         // - Doc: LTO is N/A for the Doc unit itself since rustdoc does not
@@ -111,7 +112,7 @@ fn calculate(
     // For example, a cdylib/rlib combination won't allow LTO.
     let all_lto_types = crate_types.iter().all(CrateType::can_lto);
     // Compute the LTO based on the profile, and what our parent requires.
-    let lto = if unit.target.for_host() {
+    let lto = if unit.runs_on_host() {
         // Disable LTO for host builds since we only really want to perform LTO
         // for the final binary, and LTO on plugins/build scripts/proc macros is
         // largely not desired.

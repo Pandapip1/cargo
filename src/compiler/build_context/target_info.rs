@@ -592,6 +592,12 @@ impl TargetInfo {
                 }
             }
             CompileMode::Check { .. } => Ok((vec![FileType::new_rmeta()], Vec::new())),
+            CompileMode::MeasurementInterface => {
+                match self.file_types(&CrateType::Rlib, FileFlavor::Linkable, target_triple)? {
+                    Some(fts) => Ok((fts, Vec::new())),
+                    None => Ok((Vec::new(), vec![CrateType::Rlib])),
+                }
+            }
             CompileMode::Doc { .. }
             | CompileMode::Doctest
             | CompileMode::Docscrape
