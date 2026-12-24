@@ -53,6 +53,8 @@ pub struct TargetInfo {
     pub supports_std: Option<bool>,
     /// Supported values for `-Csplit-debuginfo=` flag, queried from rustc
     support_split_debuginfo: Vec<String>,
+    /// Whether rustc takes `-Z measurement-workspace`, probed once per target.
+    pub supports_measurement_workspace: bool,
     /// Path to the sysroot.
     pub sysroot: PathBuf,
     /// Path to the "lib" directory in the sysroot which rustc uses for linking
@@ -206,6 +208,13 @@ impl TargetInfo {
             kind.add_target_arg(&mut process);
 
             let crate_type_process = process.clone();
+            let mut measurement_probe = process.clone();
+            measurement_probe
+                .arg("-Z")
+                .arg("measurement-workspace=___=probe");
+            let supports_measurement_workspace = rustc
+                .cached_output(&measurement_probe, extra_fingerprint)
+                .is_ok();
             const KNOWN_CRATE_TYPES: &[CrateType] = &[
                 CrateType::Bin,
                 CrateType::Rlib,
@@ -369,6 +378,7 @@ impl TargetInfo {
                 cfg,
                 supports_std,
                 support_split_debuginfo,
+                supports_measurement_workspace,
             });
         }
     }

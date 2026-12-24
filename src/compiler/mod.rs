@@ -1493,6 +1493,9 @@ fn build_base_args(
     let meta = build_runner.files().metadata(unit);
     cmd.arg("-C")
         .arg(&format!("metadata={}", meta.c_metadata()));
+    if let Some(workspace) = measurement_workspace(build_runner, unit) {
+        cmd.arg("-Z").arg(workspace);
+    }
     if let Some(c_extra_filename) = meta.c_extra_filename() {
         cmd.arg("-C")
             .arg(&format!("extra-filename=-{c_extra_filename}"));
@@ -2836,4 +2839,34 @@ fn rustdoc_dep_info_loc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Path
     let mut loc = build_runner.files().fingerprint_file_path(unit, "");
     loc.set_extension("d");
     loc
+}
+
+/// `-Z measurement-workspace=<crate_name>=<metadata>,...` naming every workspace member unit of
+/// the build, for a rustc that takes it.
+fn measurement_workspace(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<String> {
+    let bcx = build_runner.bcx;
+    if !bcx.target_data.info(unit.kind).supports_measurement_workspace {
+        return None;
+    }
+    let mut entries: Vec<String> = bcx
+        .unit_graph
+        .keys()
+        .filter(|member| {
+            bcx.ws.is_member(&member.pkg)
+                && !member.mode.is_doc()
+                && !member.mode.is_doc_test()
+                && !member.mode.is_doc_scrape()
+                && !member.mode.is_run_custom_build()
+        })
+        .map(|member| {
+            format!(
+                "{}={}",
+                member.target.crate_name(),
+                build_runner.files().metadata(member).c_metadata()
+            )
+        })
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    Some(format!("measurement-workspace={}", entries.join(",")))
 }
