@@ -272,6 +272,15 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                         }
                     }
                 }
+                if self
+                    .bcx
+                    .target_data
+                    .info(unit.kind)
+                    .rustdoc_supports_measurement_workspace
+                {
+                    args.push("-Z".into());
+                    args.push(compiler::measurement_workspace(&self).into());
+                }
                 args.extend(unit.rustdocflags.iter().map(Into::into));
 
                 use super::MessageFormat;

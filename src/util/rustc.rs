@@ -159,6 +159,19 @@ impl Rustc {
             .unwrap()
             .cached_output(cmd, extra_fingerprint)
     }
+
+    /// Like [`Rustc::cached_output`], for another program of the toolchain such as `rustdoc`:
+    /// the program's own executable is part of the key.
+    pub fn cached_tool_output(
+        &self,
+        cmd: &ProcessBuilder,
+        extra_fingerprint: u64,
+    ) -> CargoResult<(String, String)> {
+        let mut hasher = StableHasher::new();
+        extra_fingerprint.hash(&mut hasher);
+        hash_exe(&mut hasher, Path::new(cmd.get_program()))?;
+        self.cached_output(cmd, Hasher::finish(&hasher))
+    }
 }
 
 /// It is a well known fact that `rustc` is not the fastest compiler in the
@@ -324,20 +337,6 @@ fn rustc_fingerprint(
 ) -> CargoResult<u64> {
     let mut hasher = StableHasher::new();
 
-    let hash_exe = |hasher: &mut _, path| -> CargoResult<()> {
-        let path = paths::resolve_executable(path)?;
-        path.hash(hasher);
-
-        let meta = paths::metadata(&path)?;
-        meta.len().hash(hasher);
-
-        // Often created and modified are the same, but not all filesystems support the former,
-        // and distro reproducible builds may clamp the latter, so we try to use both.
-        FileTime::from_creation_time(&meta).hash(hasher);
-        FileTime::from_last_modification_time(&meta).hash(hasher);
-        Ok(())
-    };
-
     hash_exe(&mut hasher, rustc)?;
     if let Some(wrapper) = wrapper {
         hash_exe(&mut hasher, wrapper)?;
@@ -380,6 +379,20 @@ fn rustc_fingerprint(
     }
 
     Ok(Hasher::finish(&hasher))
+}
+
+fn hash_exe(hasher: &mut StableHasher, path: &Path) -> CargoResult<()> {
+    let path = paths::resolve_executable(path)?;
+    path.hash(hasher);
+
+    let meta = paths::metadata(&path)?;
+    meta.len().hash(hasher);
+
+    // Often created and modified are the same, but not all filesystems support the former,
+    // and distro reproducible builds may clamp the latter, so we try to use both.
+    FileTime::from_creation_time(&meta).hash(hasher);
+    FileTime::from_last_modification_time(&meta).hash(hasher);
+    Ok(())
 }
 
 fn process_fingerprint(cmd: &ProcessBuilder, extra_fingerprint: u64) -> u64 {

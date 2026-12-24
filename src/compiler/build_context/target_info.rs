@@ -55,6 +55,8 @@ pub struct TargetInfo {
     support_split_debuginfo: Vec<String>,
     /// Whether rustc takes `-Z measurement-workspace`, probed once per target.
     pub supports_measurement_workspace: bool,
+    /// Whether rustdoc takes `-Z measurement-workspace` for doctests, probed once per target.
+    pub rustdoc_supports_measurement_workspace: bool,
     /// Path to the sysroot.
     pub sysroot: PathBuf,
     /// Path to the "lib" directory in the sysroot which rustc uses for linking
@@ -360,25 +362,42 @@ impl TargetInfo {
                 }
             }
 
+            let rustdocflags = extra_args(
+                gctx,
+                requested_kinds,
+                &rustc.host,
+                Some(&cfg),
+                kind,
+                Flags::Rustdoc,
+            )?;
+            let mut rustdoc_probe = ProcessBuilder::new(gctx.rustdoc()?);
+            apply_env_config(gctx, &mut rustdoc_probe)?;
+            rustdoc_probe
+                .arg("-")
+                .arg("--crate-name")
+                .arg("___")
+                .arg("--test")
+                .args(&rustdocflags)
+                .arg("-Z")
+                .arg("measurement-workspace=___=probe")
+                .env_remove("RUSTC_LOG");
+            kind.add_target_arg(&mut rustdoc_probe);
+            let rustdoc_supports_measurement_workspace = rustc
+                .cached_tool_output(&rustdoc_probe, extra_fingerprint)
+                .is_ok();
+
             return Ok(TargetInfo {
                 crate_type_process,
                 crate_types: RefCell::new(map),
                 sysroot,
                 sysroot_target_libdir,
                 rustflags: rustflags.into(),
-                rustdocflags: extra_args(
-                    gctx,
-                    requested_kinds,
-                    &rustc.host,
-                    Some(&cfg),
-                    kind,
-                    Flags::Rustdoc,
-                )?
-                .into(),
+                rustdocflags: rustdocflags.into(),
                 cfg,
                 supports_std,
                 support_split_debuginfo,
                 supports_measurement_workspace,
+                rustdoc_supports_measurement_workspace,
             });
         }
     }
