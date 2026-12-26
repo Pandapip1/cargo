@@ -346,7 +346,7 @@ fn rustc(
     if measurement_export_file.is_some() {
         let mut link_outputs = outputs
             .iter()
-            .filter(|file| file.flavor == FileFlavor::Linkable);
+            .filter(|file| file.crate_type == Some(CrateType::ProcMacro));
         let output = link_outputs
             .next()
             .context("missing proc-macro library output")?;

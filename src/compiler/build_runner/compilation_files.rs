@@ -150,6 +150,8 @@ pub struct OutputFile {
     pub export_path: Option<PathBuf>,
     /// Type of the file (library / debug symbol / else).
     pub flavor: FileFlavor,
+    /// The crate type that produces the file, if it has one.
+    pub crate_type: Option<CrateType>,
 }
 
 impl OutputFile {
@@ -553,6 +555,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     hardlink,
                     export_path: None,
                     flavor: FileFlavor::Normal,
+                    crate_type: None,
                 }];
 
                 if bcx.gctx.cli_unstable().rustdoc_mergeable_info && !wants_json_doc {
@@ -565,6 +568,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                         hardlink: None,
                         export_path: None,
                         flavor: FileFlavor::DocParts,
+                        crate_type: None,
                     })
                 }
 
@@ -596,6 +600,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     hardlink: None,
                     export_path: None,
                     flavor: FileFlavor::Normal,
+                    crate_type: None,
                 }]
             }
             CompileMode::Test
@@ -612,6 +617,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                             hardlink: output.hardlink.as_ref().map(Self::append_sbom_suffix),
                             export_path: output.export_path.as_ref().map(Self::append_sbom_suffix),
                             flavor: FileFlavor::Sbom,
+                            crate_type: None,
                         })
                         .collect();
                     outputs.extend(sbom_files.into_iter());
@@ -633,6 +639,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                                 .as_ref()
                                 .map(trim_paths::append_unremap_suffix),
                             flavor: FileFlavor::Unremap,
+                            crate_type: None,
                         })
                         .collect();
                     outputs.extend(unremap_files.into_iter());
@@ -711,6 +718,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                 hardlink,
                 export_path,
                 flavor: file_type.flavor,
+                crate_type: file_type.crate_type,
             });
         }
         Ok(outputs)
