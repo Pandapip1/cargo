@@ -2846,7 +2846,7 @@ fn rustdoc_dep_info_loc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Path
     loc
 }
 
-/// `measurement-workspace=<crate_name>=<metadata>,...` naming every workspace member unit of the
+/// `measurement-workspace=<crate_name>=<metadata>,...` naming every local (path source) unit of the
 /// build, the value of `-Z` for a rustc or rustdoc that takes it.
 pub(crate) fn measurement_workspace(build_runner: &BuildRunner<'_, '_>) -> String {
     let bcx = build_runner.bcx;
@@ -2854,7 +2854,7 @@ pub(crate) fn measurement_workspace(build_runner: &BuildRunner<'_, '_>) -> Strin
         .unit_graph
         .keys()
         .filter(|member| {
-            bcx.ws.is_member(&member.pkg)
+            member.is_local()
                 && !member.mode.is_doc()
                 && !member.mode.is_doc_test()
                 && !member.mode.is_doc_scrape()
